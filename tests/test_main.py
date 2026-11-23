@@ -19,6 +19,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import datetime
 import json
 import os
 import unittest
@@ -291,6 +292,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'sattleTask': mock_task,
             'tles': tles or [],
             'tles_age': tles_age or [],
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
     def _make_request(self, body, app_data):
@@ -396,10 +398,14 @@ class TestDiasourceHandler(unittest.IsolatedAsyncioTestCase):
             visit_id: {
                 'matched_satellites': [[], []],
                 'compute_time': 0,
+                'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
         }
         body = {'visit_id': visit_id, 'detector_id': 3, 'diasources': []}
-        request = self._make_request(body, {'visit_satellite_cache': cache})
+        request = self._make_request(body, {
+            'visit_satellite_cache': cache,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
         with patch('lsst.sattle.app.main.sattlePy.SattleFilterTask') as mock_cls:
             mock_cls.return_value.run.return_value = [101, 102]
             response = await diasource_handler(request)
@@ -407,9 +413,16 @@ class TestDiasourceHandler(unittest.IsolatedAsyncioTestCase):
 
     async def test_filter_task_error_returns_400(self):
         visit_id = 56
-        cache = {visit_id: {'matched_satellites': [[], []], 'compute_time': 0}}
+        cache = {visit_id: {
+            'matched_satellites': [[], []],
+            'compute_time': 0,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }}
         body = {'visit_id': visit_id, 'detector_id': 0, 'diasources': []}
-        request = self._make_request(body, {'visit_satellite_cache': cache})
+        request = self._make_request(body, {
+            'visit_satellite_cache': cache,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
         with patch('lsst.sattle.app.main.logger'), \
              patch('lsst.sattle.app.main.sattlePy.SattleFilterTask') as mock_cls:
             mock_cls.return_value.run.side_effect = RuntimeError("Failed to filter diasources: error")
