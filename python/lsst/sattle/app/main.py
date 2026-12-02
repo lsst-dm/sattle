@@ -1,3 +1,24 @@
+# This file is part of sattle.
+#
+# Developed for the LSST Data Management System.
+# This product includes software developed by the LSST Project
+# (https://www.lsst.org).
+# See the COPYRIGHT file at the top-level directory of this distribution
+# for details of code ownership.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 from collections import defaultdict
 import asyncio
 from aiohttp import web
@@ -415,7 +436,7 @@ class TLE:
 async def cache_update(visit_satellite_cache, tles, force_update=None):
     """Main loop that clears the cache according to the clock."""
     interval = 10  # seconds
-    expire_cache_time_min = 720  # minutes (12 hours)
+    expire_cache_time_min = 10080  # minutes (7 days)
 
     while True:
         try:
@@ -423,12 +444,13 @@ async def cache_update(visit_satellite_cache, tles, force_update=None):
 
             time_now = time()
 
-            for visit_id, cache in visit_satellite_cache.items():
-                if time_now > (cache['compute_time'] + expire_cache_time_min * 60):
-                    try:
-                        visit_satellite_cache.pop(visit_id, None)
-                    except KeyError:
-                        continue
+            expired = [
+                visit_id
+                for visit_id, cache in visit_satellite_cache.items()
+                if time_now > (cache['compute_time'] + expire_cache_time_min * 60)
+            ]
+            for visit_id in expired:
+                visit_satellite_cache.pop(visit_id, None)
 
         except Exception as e:
             # So you can observe on disconnects and such.
@@ -438,30 +460,50 @@ async def cache_update(visit_satellite_cache, tles, force_update=None):
     return
 
 
-async def tle_update(visit_satellite_cache, tles, tles_age, app):
+async def tle_update(app):
     """Refresh the TLE catalog on a fixed interval."""
     while True:
+        status = app['tle_refresh_status']
         try:
             await asyncio.sleep(CATALOG_REFRESH_INTERVAL)
-            new_tles, new_tles_age = await asyncio.wait_for(
-                asyncio.to_thread(read_tles, 'catalog', all_cats=ALL_CATS),
-                timeout=CATALOG_REFRESH_TIMEOUT,
-            )
-            app['tles'] = new_tles
-            app['tles_age'] = new_tles_age
-            app['tle_catalog_timestamp'] = (
-                datetime.datetime.now(datetime.timezone.utc).isoformat()
-            )
-            logger.info(f"Hourly TLE refresh succeeded: {len(new_tles)} satellites")
+            if app['tle_refresh_lock'].locked():
+                logger.info("Skipping hourly TLE refresh, a refresh is already in progress")
+                continue
+            async with app['tle_refresh_lock']:
+                new_tles, new_tles_age = await asyncio.wait_for(
+                    asyncio.to_thread(read_tles, 'catalog', all_cats=ALL_CATS),
+                    timeout=CATALOG_REFRESH_TIMEOUT,
+                )
+                app['tles'] = new_tles
+                app['tles_age'] = new_tles_age
+                app['tle_catalog_timestamp'] = (
+                    datetime.datetime.now(datetime.timezone.utc).isoformat()
+                )
+                status['last_refresh_success'] = True
+                status['last_refresh_error'] = None
+                status['last_refresh_timestamp'] = app['tle_catalog_timestamp']
+                status['refresh_success_count'] += 1
+                logger.info(f"Hourly TLE refresh succeeded: {len(new_tles)} satellites")
 
         except asyncio.TimeoutError:
-            logger.warning(
-                f"TLE catalog refresh timed out after "
-                f"{CATALOG_REFRESH_TIMEOUT}s, keeping current catalog"
+            msg = (f"TLE catalog refresh timed out after "
+                   f"{CATALOG_REFRESH_TIMEOUT}s, keeping current catalog")
+            logger.warning(msg)
+            status['last_refresh_success'] = False
+            status['last_refresh_error'] = msg
+            status['last_refresh_timestamp'] = (
+                datetime.datetime.now(datetime.timezone.utc).isoformat()
             )
+            status['refresh_failure_count'] += 1
 
         except Exception as e:
-            logger.error(f"TLE catalog refresh failed: {e}", exc_info=True)
+            logger.exception("TLE catalog refresh failed")
+            status['last_refresh_success'] = False
+            status['last_refresh_error'] = str(e)
+            status['last_refresh_timestamp'] = (
+                datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            status['refresh_failure_count'] += 1
 
 
 async def aio_scheduler_status_handler(request):
@@ -516,58 +558,77 @@ async def health_handler(request):
             {"status": "unhealthy", "error": str(e)}, status=500)
 
     cache = request.app.get('visit_satellite_cache', {})
+    age = _catalog_age_hours(request.app.get('tle_catalog_timestamp'))
+
+    if age is None or age > CATALOG_AGE_ERROR_HOURS:
+        health_status = "critical"
+        http_status = 503
+    elif age > CATALOG_AGE_WARNING_HOURS:
+        health_status = "degraded"
+        http_status = 200
+    else:
+        health_status = "healthy"
+        http_status = 200
 
     return web.json_response({
-        "status": "healthy",
+        "status": health_status,
         "cached_visits": len(cache),
         "tle_catalog_timestamp": request.app.get('tle_catalog_timestamp'),
+        "tle_catalog_age_hours": round(age, 1) if age is not None else None,
         "tle_refresh_status": request.app.get('tle_refresh_status'),
-    })
+    }, status=http_status)
 
 
 async def refresh_tles_handler(request):
     """Refresh the TLE catalog on demand."""
+    lock = request.app['tle_refresh_lock']
+    if lock.locked():
+        return web.json_response(
+            {"status": "in_progress", "error": "A TLE refresh is already running"},
+            status=409)
+
     status = request.app['tle_refresh_status']
-    try:
-        tles, tles_age = await asyncio.wait_for(
-            asyncio.to_thread(read_tles, 'catalog', all_cats=ALL_CATS),
-            timeout=CATALOG_REFRESH_TIMEOUT,
-        )
-        request.app['tles'] = tles
-        request.app['tles_age'] = tles_age
-        request.app['tle_catalog_timestamp'] = (
-            datetime.datetime.now(datetime.timezone.utc).isoformat()
-        )
-        status['last_refresh_success'] = True
-        status['last_refresh_error'] = None
-        status['last_refresh_timestamp'] = request.app['tle_catalog_timestamp']
-        status['refresh_success_count'] += 1
-        logger.info(f"TLE catalog refreshed: {len(tles)} satellites")
-        return web.json_response({
-            "status": "refreshed",
-            "satellite_count": len(tles),
-        })
-    except asyncio.TimeoutError:
-        msg = f"TLE refresh timed out after {CATALOG_REFRESH_TIMEOUT}s"
-        logger.error(msg)
-        status['last_refresh_success'] = False
-        status['last_refresh_error'] = msg
-        status['last_refresh_timestamp'] = (
-            datetime.datetime.now(datetime.timezone.utc).isoformat()
-        )
-        status['refresh_failure_count'] += 1
-        return web.json_response(
-            {"status": "timeout", "error": msg}, status=504)
-    except Exception as e:
-        logger.error(f"TLE refresh failed: {e}")
-        status['last_refresh_success'] = False
-        status['last_refresh_error'] = str(e)
-        status['last_refresh_timestamp'] = (
-            datetime.datetime.now(datetime.timezone.utc).isoformat()
-        )
-        status['refresh_failure_count'] += 1
-        return web.json_response(
-            {"status": "failed", "error": str(e)}, status=500)
+    async with lock:
+        try:
+            tles, tles_age = await asyncio.wait_for(
+                asyncio.to_thread(read_tles, 'catalog', all_cats=ALL_CATS),
+                timeout=CATALOG_REFRESH_TIMEOUT,
+            )
+            request.app['tles'] = tles
+            request.app['tles_age'] = tles_age
+            request.app['tle_catalog_timestamp'] = (
+                datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            status['last_refresh_success'] = True
+            status['last_refresh_error'] = None
+            status['last_refresh_timestamp'] = request.app['tle_catalog_timestamp']
+            status['refresh_success_count'] += 1
+            logger.info(f"TLE catalog refreshed: {len(tles)} satellites")
+            return web.json_response({
+                "status": "refreshed",
+                "satellite_count": len(tles),
+            })
+        except asyncio.TimeoutError:
+            msg = f"TLE refresh timed out after {CATALOG_REFRESH_TIMEOUT}s"
+            logger.error(msg)
+            status['last_refresh_success'] = False
+            status['last_refresh_error'] = msg
+            status['last_refresh_timestamp'] = (
+                datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            status['refresh_failure_count'] += 1
+            return web.json_response(
+                {"status": "timeout", "error": msg}, status=504)
+        except Exception as e:
+            logger.exception("TLE refresh failed")
+            status['last_refresh_success'] = False
+            status['last_refresh_error'] = str(e)
+            status['last_refresh_timestamp'] = (
+                datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            status['refresh_failure_count'] += 1
+            return web.json_response(
+                {"status": "failed", "error": str(e)}, status=500)
 
 
 async def visit_handler(request):
@@ -733,6 +794,7 @@ async def build_server(address, port, visit_satellite_cache, tles, tles_age,
     app['sattleTask'] = sattleTask
     app['tle_catalog_timestamp'] = tle_catalog_timestamp
     app['tle_refresh_status'] = _default_refresh_status()
+    app['tle_refresh_lock'] = asyncio.Lock()
 
     server = await loop.create_server(app.make_handler(), address, port)
     return server, app
@@ -759,7 +821,7 @@ def main():
     logger.info("Server ready!")
 
     task = loop.create_task(cache_update(visit_satellite_cache, tles, tles_age)) # noqa
-    tle_task = loop.create_task(tle_update(visit_satellite_cache, tles, tles_age, app)) # noqa
+    tle_task = loop.create_task(tle_update(app)) # noqa
     try:
         loop.run_forever()
     except KeyboardInterrupt:

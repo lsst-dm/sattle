@@ -1,3 +1,25 @@
+# This file is part of sattle.
+#
+# Developed for the LSST Data Management System.
+# This product includes software developed by the LSST Project
+# (https://www.lsst.org).
+# See the COPYRIGHT file at the top-level directory of this distribution
+# for details of code ownership.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import asyncio
 import unittest
 import logging
 import datetime
@@ -390,6 +412,7 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app['sattleTask'] = MagicMock()
         self.app['tle_catalog_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.app['tle_refresh_status'] = _default_refresh_status()
+        self.app['tle_refresh_lock'] = asyncio.Lock()
 
         self.server = TestServer(self.app)
         self.client = TestClient(self.server)
@@ -564,7 +587,9 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.request('GET', '/health')
         self.assertEqual(resp.status, 200)
         json_resp = await resp.json()
+        self.assertEqual(json_resp['status'], 'healthy')
         self.assertIsNotNone(json_resp['tle_catalog_timestamp'])
+        self.assertIsNotNone(json_resp['tle_catalog_age_hours'])
         self.assertNotIn('tle_count', json_resp)
         self.assertIn('cached_visits', json_resp)
         self.assertIn('tle_refresh_status', json_resp)

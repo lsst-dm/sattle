@@ -454,10 +454,10 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
     @patch('lsst.sattle.app.main._startup_self_test')
     async def test_healthy_returns_200(self, mock_self_test):
         """health_handler should return 200 with status info when
-        self-test passes."""
+        self-test passes and catalog is fresh."""
         app_data = {
             'visit_satellite_cache': {'v1': {}, 'v2': {}},
-            'tle_catalog_timestamp': '2026-01-15T12:00:00+00:00',
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         request = self._make_request(app_data)
         response = await health_handler(request)
@@ -465,7 +465,60 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         body = json.loads(response.body)
         self.assertEqual(body['status'], 'healthy')
         self.assertEqual(body['cached_visits'], 2)
-        self.assertEqual(body['tle_catalog_timestamp'], '2026-01-15T12:00:00+00:00')
+        self.assertIsNotNone(body['tle_catalog_age_hours'])
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_degraded_returns_200(self, mock_self_test):
+        """health_handler should return 200 with 'degraded' when catalog
+        is between 24h and 72h old."""
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=48)
+        ).isoformat()
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': stale_ts,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 200)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'degraded')
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_critical_returns_503(self, mock_self_test):
+        """health_handler should return 503 with 'critical' when catalog
+        is older than 72h."""
+        expired_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=100)
+        ).isoformat()
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': expired_ts,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 503)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'critical')
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_critical_when_no_timestamp(self, mock_self_test):
+        """health_handler should return 503 with 'critical' when catalog
+        timestamp is None."""
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': None,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 503)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'critical')
+        self.assertEqual(body['cached_visits'], 0)
+        self.assertIsNone(body['tle_catalog_timestamp'])
+        self.assertIsNone(body['tle_catalog_age_hours'])
 
     @patch('lsst.sattle.app.main._startup_self_test',
            side_effect=RuntimeError('self-test boom'))
@@ -481,20 +534,6 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         body = json.loads(response.body)
         self.assertEqual(body['status'], 'unhealthy')
         self.assertIn('self-test boom', body['error'])
-
-    @patch('lsst.sattle.app.main._startup_self_test')
-    async def test_healthy_with_empty_state(self, mock_self_test):
-        """health_handler should report zeros when no visits are cached."""
-        app_data = {
-            'visit_satellite_cache': {},
-            'tle_catalog_timestamp': None,
-        }
-        request = self._make_request(app_data)
-        response = await health_handler(request)
-        self.assertEqual(response.status, 200)
-        body = json.loads(response.body)
-        self.assertEqual(body['cached_visits'], 0)
-        self.assertIsNone(body['tle_catalog_timestamp'])
 
 
 if __name__ == '__main__':
