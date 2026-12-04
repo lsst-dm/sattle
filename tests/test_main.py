@@ -19,6 +19,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import datetime
 import json
 import os
 import unittest
@@ -291,6 +292,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'sattleTask': mock_task,
             'tles': tles or [],
             'tles_age': tles_age or [],
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
     def _make_request(self, body, app_data):
@@ -396,10 +398,14 @@ class TestDiasourceHandler(unittest.IsolatedAsyncioTestCase):
             visit_id: {
                 'matched_satellites': [[], []],
                 'compute_time': 0,
+                'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
         }
         body = {'visit_id': visit_id, 'detector_id': 3, 'diasources': []}
-        request = self._make_request(body, {'visit_satellite_cache': cache})
+        request = self._make_request(body, {
+            'visit_satellite_cache': cache,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
         with patch('lsst.sattle.app.main.sattlePy.SattleFilterTask') as mock_cls:
             mock_cls.return_value.run.return_value = [101, 102]
             response = await diasource_handler(request)
@@ -407,9 +413,16 @@ class TestDiasourceHandler(unittest.IsolatedAsyncioTestCase):
 
     async def test_filter_task_error_returns_400(self):
         visit_id = 56
-        cache = {visit_id: {'matched_satellites': [[], []], 'compute_time': 0}}
+        cache = {visit_id: {
+            'matched_satellites': [[], []],
+            'compute_time': 0,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }}
         body = {'visit_id': visit_id, 'detector_id': 0, 'diasources': []}
-        request = self._make_request(body, {'visit_satellite_cache': cache})
+        request = self._make_request(body, {
+            'visit_satellite_cache': cache,
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
         with patch('lsst.sattle.app.main.logger'), \
              patch('lsst.sattle.app.main.sattlePy.SattleFilterTask') as mock_cls:
             mock_cls.return_value.run.side_effect = RuntimeError("Failed to filter diasources: error")
@@ -441,10 +454,10 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
     @patch('lsst.sattle.app.main._startup_self_test')
     async def test_healthy_returns_200(self, mock_self_test):
         """health_handler should return 200 with status info when
-        self-test passes."""
+        self-test passes and catalog is fresh."""
         app_data = {
             'visit_satellite_cache': {'v1': {}, 'v2': {}},
-            'tle_catalog_timestamp': '2026-01-15T12:00:00+00:00',
+            'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         request = self._make_request(app_data)
         response = await health_handler(request)
@@ -452,7 +465,60 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         body = json.loads(response.body)
         self.assertEqual(body['status'], 'healthy')
         self.assertEqual(body['cached_visits'], 2)
-        self.assertEqual(body['tle_catalog_timestamp'], '2026-01-15T12:00:00+00:00')
+        self.assertIsNotNone(body['tle_catalog_age_hours'])
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_degraded_returns_200(self, mock_self_test):
+        """health_handler should return 200 with 'degraded' when catalog
+        is between 24h and 72h old."""
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=48)
+        ).isoformat()
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': stale_ts,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 200)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'degraded')
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_critical_returns_503(self, mock_self_test):
+        """health_handler should return 503 with 'critical' when catalog
+        is older than 72h."""
+        expired_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=100)
+        ).isoformat()
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': expired_ts,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 503)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'critical')
+
+    @patch('lsst.sattle.app.main._startup_self_test')
+    async def test_critical_when_no_timestamp(self, mock_self_test):
+        """health_handler should return 503 with 'critical' when catalog
+        timestamp is None."""
+        app_data = {
+            'visit_satellite_cache': {},
+            'tle_catalog_timestamp': None,
+        }
+        request = self._make_request(app_data)
+        response = await health_handler(request)
+        self.assertEqual(response.status, 503)
+        body = json.loads(response.body)
+        self.assertEqual(body['status'], 'critical')
+        self.assertEqual(body['cached_visits'], 0)
+        self.assertIsNone(body['tle_catalog_timestamp'])
+        self.assertIsNone(body['tle_catalog_age_hours'])
 
     @patch('lsst.sattle.app.main._startup_self_test',
            side_effect=RuntimeError('self-test boom'))
@@ -468,20 +534,6 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         body = json.loads(response.body)
         self.assertEqual(body['status'], 'unhealthy')
         self.assertIn('self-test boom', body['error'])
-
-    @patch('lsst.sattle.app.main._startup_self_test')
-    async def test_healthy_with_empty_state(self, mock_self_test):
-        """health_handler should report zeros when no visits are cached."""
-        app_data = {
-            'visit_satellite_cache': {},
-            'tle_catalog_timestamp': None,
-        }
-        request = self._make_request(app_data)
-        response = await health_handler(request)
-        self.assertEqual(response.status, 200)
-        body = json.loads(response.body)
-        self.assertEqual(body['cached_visits'], 0)
-        self.assertIsNone(body['tle_catalog_timestamp'])
 
 
 if __name__ == '__main__':
