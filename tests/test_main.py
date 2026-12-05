@@ -19,6 +19,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import asyncio
 import datetime
 import json
 import os
@@ -293,6 +294,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'tles': tles or [],
             'tles_age': tles_age or [],
             'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'historical_catalog_locks': defaultdict(asyncio.Lock),
         }
 
     def _make_request(self, body, app_data):

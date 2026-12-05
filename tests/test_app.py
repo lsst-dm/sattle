@@ -36,6 +36,7 @@ from lsst.sattle.app.constants import (
 )
 from lsst.sattle.app.main import (
     _default_refresh_status, _catalog_age_hours,
+    CATALOG_REFRESH_TIMEOUT,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,
@@ -413,6 +414,7 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app['tle_catalog_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.app['tle_refresh_status'] = _default_refresh_status()
         self.app['tle_refresh_lock'] = asyncio.Lock()
+        self.app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
 
         self.server = TestServer(self.app)
         self.client = TestClient(self.server)
@@ -728,6 +730,54 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
             }
             resp = await self.client.request('PUT', '/visit_cache', json=data)
             self.assertEqual(resp.status, 200)
+
+    # -- Historical catalog lock tests --
+
+    async def test_visit_handler_historical_lock_prevents_duplicate_fetch(self):
+        """Two historical requests for the same visit should only fetch once."""
+        with patch('lsst.sattle.app.main.read_tles') as mock_read:
+            mock_read.return_value = ([], [])
+            mock_task = self.app['sattleTask']
+            mock_task.run.return_value = [[], []]
+
+            data = {
+                'visit_id': 'hist_dup',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            resp1 = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp1.status, 200)
+            resp2 = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp2.status, 200)
+            text2 = await resp2.text()
+            self.assertIn('already loaded', text2)
+            mock_read.assert_called_once()
+
+    @patch('lsst.sattle.app.main.CATALOG_REFRESH_TIMEOUT', 0.01)
+    async def test_visit_handler_historical_timeout_returns_504(self):
+        """Return 504 when historical catalog fetch times out."""
+        import time as time_mod
+
+        def slow_read(*args, **kwargs):
+            time_mod.sleep(1)
+            return ([], [])
+
+        with patch('lsst.sattle.app.main.read_tles', side_effect=slow_read):
+            data = {
+                'visit_id': 'hist_timeout',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            resp = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp.status, 504)
+            text = await resp.text()
+            self.assertIn('timed out', text)
 
     # -- Catalog age checks on diasource_handler --
 

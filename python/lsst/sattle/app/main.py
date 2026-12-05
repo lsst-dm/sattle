@@ -671,7 +671,17 @@ async def visit_handler(request):
     try:
         # Used if re-running a pipeline on previous visits
         if is_historical:
-            tles, tles_age = read_tles('catalog', date=str(data['exposure_start_mjd']), all_cats=ALL_CATS)
+            date_key = str(data['exposure_start_mjd'])
+            lock = request.app['historical_catalog_locks'][date_key]
+            async with lock:
+                if cache_key in cache:
+                    msg = f"Visit {data['visit_id']} already loaded."
+                    return web.Response(status=200, text=msg)
+                tles, tles_age = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        read_tles, 'catalog', date=date_key, all_cats=ALL_CATS),
+                    timeout=CATALOG_REFRESH_TIMEOUT,
+                )
             logger.info(f"Using historical catalog: date={data['exposure_start_mjd']}")
         else:
             tles = request.app['tles']
@@ -689,6 +699,11 @@ async def visit_handler(request):
         cache[cache_key]['compute_time'] = time()
         cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
 
+    except asyncio.TimeoutError:
+        msg = (f"Historical catalog fetch timed out after "
+               f"{CATALOG_REFRESH_TIMEOUT}s")
+        logger.error(msg)
+        return web.Response(status=504, text=msg)
     except Exception as e:
         # So you can observe on disconnects and such.
         logger.exception(e)
@@ -795,6 +810,7 @@ async def build_server(address, port, visit_satellite_cache, tles, tles_age,
     app['tle_catalog_timestamp'] = tle_catalog_timestamp
     app['tle_refresh_status'] = _default_refresh_status()
     app['tle_refresh_lock'] = asyncio.Lock()
+    app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
 
     server = await loop.create_server(app.make_handler(), address, port)
     return server, app
