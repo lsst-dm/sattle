@@ -824,16 +824,30 @@ async def diasource_handler(request):
     return response
 
 
-async def build_server(address, port, visit_satellite_cache, tles, tles_age,
-                       sattleTask, tle_catalog_timestamp):
-    # For most applications -- those with one event loop --
-    # you don't need to pass around a loop object. At anytime,
-    # you can retrieve it with a call to asyncio.get_event_loop().
-    # Internally, aiohttp uses this pattern a lot. But, sometimes
-    # "explicit is better than implicit." (At other times, it's
-    # noise.)
-    loop = asyncio.get_event_loop()
-    app = web.Application(loop=loop, client_max_size=40 * 1024 * 1024)
+async def start_background_tasks(app):
+    """Start background tasks when the app starts."""
+    app['cache_update_task'] = asyncio.create_task(
+        cache_update(app['visit_satellite_cache'], app['tles'],
+                     historical_catalog_locks=app['historical_catalog_locks']))
+    app['tle_update_task'] = asyncio.create_task(tle_update(app))
+
+
+async def cleanup_background_tasks(app):
+    """Cancel background tasks on shutdown."""
+    for key in ('cache_update_task', 'tle_update_task'):
+        task = app.get(key)
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+def create_app(visit_satellite_cache, tles, tles_age,
+               sattleTask, tle_catalog_timestamp):
+    """Build and return the aiohttp Application."""
+    app = web.Application(client_max_size=40 * 1024 * 1024)
     app.router.add_route('GET', "/health", health_handler)
     app.router.add_route('PUT', "/visit_cache", visit_handler)
     app.router.add_route('GET', "/visit_cache", get_cache_handler)
@@ -849,8 +863,10 @@ async def build_server(address, port, visit_satellite_cache, tles, tles_age,
     app['tle_refresh_lock'] = asyncio.Lock()
     app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
 
-    server = await loop.create_server(app.make_handler(), address, port)
-    return server, app
+    app.on_startup.append(start_background_tasks)
+    app.on_cleanup.append(cleanup_background_tasks)
+
+    return app
 
 
 def main():
@@ -858,30 +874,13 @@ def main():
 
     _startup_self_test()
 
-    HOST = '0.0.0.0'
-    PORT = 9999
-
     visit_satellite_cache = defaultdict(dict)
     # Current catalog will always be loaded.
     tles, tles_age = read_tles('catalog', all_cats=ALL_CATS)
     tle_catalog_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     sattleTask = sattlePy.SattleTask()
 
-    loop = asyncio.get_event_loop()
-    _, app = loop.run_until_complete(
-        build_server(HOST, PORT, visit_satellite_cache, tles, tles_age,
-                     sattleTask, tle_catalog_timestamp))
+    app = create_app(visit_satellite_cache, tles, tles_age,
+                     sattleTask, tle_catalog_timestamp)
     logger.info("Server ready!")
-
-    task = loop.create_task(cache_update(  # noqa
-        visit_satellite_cache, tles, tles_age,
-        historical_catalog_locks=app['historical_catalog_locks']))
-    tle_task = loop.create_task(tle_update(app)) # noqa
-    try:
-        loop.run_forever()
-    except KeyboardInterrupt:
-        logger.info("Shutting Down!")
-        for task in asyncio.all_tasks(loop):
-            task.cancel()
-        loop.stop()
-        loop.close()
+    web.run_app(app, host='0.0.0.0', port=9999)
