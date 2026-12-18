@@ -422,7 +422,8 @@ def read_tles(tle_source, filename=None, write_file=False, params=None, date=Non
         logger.info("The total number of satellites is " + str(len(tles)))
         logger.info("The number of satellites with long time deltas is " + str(long_delta))
         logger.info("The number of satellites with short time deltas is " + str(short_delta))
-        logger.info("The average time delta of the satellite tles is " + str(total_delta / len(tles)))
+        if len(tles) > 0:
+            logger.info("The average time delta of the satellite tles is " + str(total_delta / len(tles)))
         if long_delta > 0:
             logger.info("The average long time delta is " + str(long_delta_val / long_delta))
         if short_delta > 0:
