@@ -25,6 +25,7 @@ from aiohttp import web
 from time import time
 import logging
 import os
+import resource
 import requests
 import logging.config
 from astropy.time import Time, TimeDelta
@@ -44,6 +45,7 @@ CATALOG_REFRESH_INTERVAL = 3600   # 1 hour between refresh attempts
 CATALOG_REFRESH_TIMEOUT = 600     # 10 minutes max per refresh attempt
 CATALOG_AGE_WARNING_HOURS = 24
 CATALOG_AGE_ERROR_HOURS = 72      # 3 days
+MAX_CACHE_VISITS = 1000
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,22 @@ def _default_refresh_status():
         'refresh_success_count': 0,
         'refresh_failure_count': 0,
     }
+
+
+def _evict_oldest_visits(cache, max_size):
+    """Evict the oldest cache entries when the cache exceeds max_size."""
+    if len(cache) < max_size:
+        return 0
+    entries = sorted(
+        cache.items(),
+        key=lambda item: item[1].get('compute_time', 0),
+    )
+    evict_count = len(cache) - max_size + 1
+    for visit_id, _ in entries[:evict_count]:
+        cache.pop(visit_id, None)
+    logger.warning(f"Cache eviction: removed {evict_count} oldest entries, "
+                   f"{len(cache)} remaining (limit {max_size})")
+    return evict_count
 
 
 def _startup_self_test():
@@ -433,7 +451,8 @@ class TLE:
         return f"TLE(line1='{self.line1}', line2='{self.line2}')"
 
 
-async def cache_update(visit_satellite_cache, tles, force_update=None):
+async def cache_update(visit_satellite_cache, tles, force_update=None,
+                       historical_catalog_locks=None):
     """Main loop that clears the cache according to the clock."""
     interval = 10  # seconds
     expire_cache_time_min = 10080  # minutes (7 days)
@@ -451,6 +470,20 @@ async def cache_update(visit_satellite_cache, tles, force_update=None):
             ]
             for visit_id in expired:
                 visit_satellite_cache.pop(visit_id, None)
+
+            _evict_oldest_visits(visit_satellite_cache, MAX_CACHE_VISITS)
+
+            if historical_catalog_locks is not None:
+                historical_keys = list(historical_catalog_locks.keys())
+                has_historical = any(
+                    k for k in visit_satellite_cache
+                    if isinstance(k, str) and k.endswith('_historical')
+                )
+                if not has_historical:
+                    for key in historical_keys:
+                        lock = historical_catalog_locks[key]
+                        if not lock.locked():
+                            del historical_catalog_locks[key]
 
         except Exception as e:
             # So you can observe on disconnects and such.
@@ -570,9 +603,12 @@ async def health_handler(request):
         health_status = "healthy"
         http_status = 200
 
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return web.json_response({
         "status": health_status,
         "cached_visits": len(cache),
+        "cache_max_visits": MAX_CACHE_VISITS,
+        "memory_rss_mb": round(rss_kb / 1024, 1),
         "tle_catalog_timestamp": request.app.get('tle_catalog_timestamp'),
         "tle_catalog_age_hours": round(age, 1) if age is not None else None,
         "tle_refresh_status": request.app.get('tle_refresh_status'),
@@ -695,6 +731,7 @@ async def visit_handler(request):
                                             tles=tles,
                                             tles_age=tles_age)  # boresight and time
 
+        _evict_oldest_visits(cache, MAX_CACHE_VISITS)
         cache[cache_key]['matched_satellites'] = matched_satellites
         cache[cache_key]['compute_time'] = time()
         cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
@@ -836,13 +873,15 @@ def main():
                      sattleTask, tle_catalog_timestamp))
     logger.info("Server ready!")
 
-    task = loop.create_task(cache_update(visit_satellite_cache, tles, tles_age)) # noqa
+    task = loop.create_task(cache_update(  # noqa
+        visit_satellite_cache, tles, tles_age,
+        historical_catalog_locks=app['historical_catalog_locks']))
     tle_task = loop.create_task(tle_update(app)) # noqa
     try:
         loop.run_forever()
     except KeyboardInterrupt:
         logger.info("Shutting Down!")
-        # Canceling pending tasks and stopping the loop
-        asyncio.gather(*asyncio.all_tasks()).cancel()
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
         loop.stop()
         loop.close()
