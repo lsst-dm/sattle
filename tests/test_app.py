@@ -35,8 +35,8 @@ from lsst.sattle.app.constants import (
     UTCFormatter, ContextFilter, LOGGING, visit_id_ctx, detector_id_ctx
 )
 from lsst.sattle.app.main import (
-    _default_refresh_status, _catalog_age_hours,
-    CATALOG_REFRESH_TIMEOUT,
+    _default_refresh_status, _catalog_age_hours, _evict_oldest_visits,
+    CATALOG_REFRESH_TIMEOUT, MAX_CACHE_VISITS,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,
@@ -465,6 +465,32 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         text = await resp.text()
         self.assertIn('already loaded', text)
 
+    async def test_visit_handler_evicts_oldest_when_full(self):
+        """Oldest cache entry evicted when cache reaches MAX_CACHE_VISITS."""
+        cache = self.app['visit_satellite_cache']
+        for i in range(MAX_CACHE_VISITS):
+            cache[f'old_{i}'] = {
+                'matched_satellites': [[], []],
+                'compute_time': float(i),
+            }
+        self.assertEqual(len(cache), MAX_CACHE_VISITS)
+
+        mock_task = self.app['sattleTask']
+        mock_task.run.return_value = [[], []]
+
+        data = {
+            'visit_id': 'newest_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 200)
+        self.assertIn('newest_visit', cache)
+        self.assertNotIn('old_0', cache)
+        self.assertLessEqual(len(cache), MAX_CACHE_VISITS)
+
     async def test_visit_handler_logs_request(self):
         """visit_handler should log the incoming request data."""
         mock_task = self.app['sattleTask']
@@ -595,6 +621,9 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tle_count', json_resp)
         self.assertIn('cached_visits', json_resp)
         self.assertIn('tle_refresh_status', json_resp)
+        self.assertEqual(json_resp['cache_max_visits'], MAX_CACHE_VISITS)
+        self.assertIsInstance(json_resp['memory_rss_mb'], float)
+        self.assertGreater(json_resp['memory_rss_mb'], 0)
 
     @patch('lsst.sattle.app.main.read_tles')
     async def test_refresh_tles_success(self, mock_read_tles):
