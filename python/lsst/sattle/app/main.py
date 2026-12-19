@@ -358,15 +358,13 @@ def read_tles(tle_source, filename=None, write_file=False, params=None, date=Non
 
         if date:
             satellite_tles = {}
+            long_delta = 0
+            short_delta = 0
+            total_delta = 0.0
+            long_delta_val = 0.0
+            short_delta_val = 0.0
 
             for line1, line2 in tle_entries:
-                # Reset counters
-                long_delta = 0
-                short_delta = 0
-                total_delta = 0.0
-                long_delta_val = 0.0
-                short_delta_val = 0.0
-
                 # Get satellite number from TLE (columns 3-7 in line 1)
                 sat_num = line1[2:7]
                 epoch_time = Time(tle_time_to_jd(line1[18:32]), format='jd', scale='utc')
@@ -475,16 +473,9 @@ async def cache_update(visit_satellite_cache, tles, force_update=None,
             _evict_oldest_visits(visit_satellite_cache, MAX_CACHE_VISITS)
 
             if historical_catalog_locks is not None:
-                historical_keys = list(historical_catalog_locks.keys())
-                has_historical = any(
-                    k for k in visit_satellite_cache
-                    if isinstance(k, str) and k.endswith('_historical')
-                )
-                if not has_historical:
-                    for key in historical_keys:
-                        lock = historical_catalog_locks[key]
-                        if not lock.locked():
-                            del historical_catalog_locks[key]
+                for key in list(historical_catalog_locks.keys()):
+                    if not historical_catalog_locks[key].locked():
+                        del historical_catalog_locks[key]
 
         except Exception as e:
             # So you can observe on disconnects and such.
@@ -877,8 +868,14 @@ def main():
 
     visit_satellite_cache = defaultdict(dict)
     # Current catalog will always be loaded.
-    tles, tles_age = read_tles('catalog', all_cats=ALL_CATS)
-    tle_catalog_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        tles, tles_age = read_tles('catalog', all_cats=ALL_CATS)
+        tle_catalog_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    except Exception:
+        logger.exception("Initial TLE catalog fetch failed; "
+                         "starting with empty catalog, background refresh will retry")
+        tles, tles_age = [], []
+        tle_catalog_timestamp = None
     sattleTask = sattlePy.SattleTask()
 
     app = create_app(visit_satellite_cache, tles, tles_age,
