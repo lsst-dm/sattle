@@ -20,6 +20,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import asyncio
+import os
 import unittest
 import logging
 import datetime
@@ -35,13 +36,15 @@ from lsst.sattle.app.constants import (
     UTCFormatter, ContextFilter, LOGGING, visit_id_ctx, detector_id_ctx
 )
 from lsst.sattle.app.main import (
-    _default_refresh_status, _catalog_age_hours, _evict_oldest_visits,
-    CATALOG_REFRESH_TIMEOUT, MAX_CACHE_VISITS,
+    _default_refresh_status, _catalog_age_hours,
+    MAX_CACHE_VISITS,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,
     refresh_tles_handler,
 )
+
+TEST_FILES_DIR = os.path.join(os.path.dirname(__file__), "test_files")
 
 
 class TestLogging(unittest.TestCase):
@@ -294,7 +297,7 @@ class TestReadTles(unittest.TestCase):
 
     def test_read_tles_from_file(self):
         """read_tles with 'tle_file' should parse TLE pairs from a file."""
-        tles, tle_age = read_tles('tle_file', filename='test_files/satchecker_output.txt')
+        tles, tle_age = read_tles('tle_file', filename=os.path.join(TEST_FILES_DIR, 'satchecker_output.txt'))
         self.assertIsInstance(tles, list)
         self.assertGreater(len(tles), 0)
         for tle in tles:
@@ -390,7 +393,7 @@ class TestReadTles(unittest.TestCase):
     def test_read_tles_file_logs_source(self):
         """read_tles('tle_file') should log that it's using a file source."""
         with self.assertLogs('lsst.sattle.app.main', level='INFO') as cm:
-            read_tles('tle_file', filename='test_files/satchecker_output.txt')
+            read_tles('tle_file', filename=os.path.join(TEST_FILES_DIR, 'satchecker_output.txt'))
 
         log_output = '\n'.join(cm.output)
         self.assertIn('TLE source: file', log_output)
@@ -763,7 +766,8 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
     # -- Historical catalog lock tests --
 
     async def test_visit_handler_historical_lock_prevents_duplicate_fetch(self):
-        """Two historical requests for the same visit should only fetch once."""
+        """Two historical requests for the same visit
+        should only fetch once."""
         with patch('lsst.sattle.app.main.read_tles') as mock_read:
             mock_read.return_value = ([], [])
             mock_task = self.app['sattleTask']
