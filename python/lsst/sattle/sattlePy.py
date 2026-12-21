@@ -377,7 +377,7 @@ class SattleFilterTask:
         # and vertical paths
         diagonal = np.arange(len(x1))[mask]
 
-        perpendicular_slope = -1 / (y2[diagonal] - y1[diagonal]) / (x2[diagonal] - x1[diagonal])
+        perpendicular_slope = -(x2[diagonal] - x1[diagonal]) / (y2[diagonal] - y1[diagonal])
 
         # Find two points on the perpendicular line
         # Expand to make a perpendicular line of length x
