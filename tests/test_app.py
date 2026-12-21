@@ -20,6 +20,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import asyncio
+import os
 import unittest
 import logging
 import datetime
@@ -36,11 +37,14 @@ from lsst.sattle.app.constants import (
 )
 from lsst.sattle.app.main import (
     _default_refresh_status, _catalog_age_hours,
+    MAX_CACHE_VISITS,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,
     refresh_tles_handler,
 )
+
+TEST_FILES_DIR = os.path.join(os.path.dirname(__file__), "test_files")
 
 
 class TestLogging(unittest.TestCase):
@@ -293,7 +297,7 @@ class TestReadTles(unittest.TestCase):
 
     def test_read_tles_from_file(self):
         """read_tles with 'tle_file' should parse TLE pairs from a file."""
-        tles, tle_age = read_tles('tle_file', filename='test_files/satchecker_output.txt')
+        tles, tle_age = read_tles('tle_file', filename=os.path.join(TEST_FILES_DIR, 'satchecker_output.txt'))
         self.assertIsInstance(tles, list)
         self.assertGreater(len(tles), 0)
         for tle in tles:
@@ -389,7 +393,7 @@ class TestReadTles(unittest.TestCase):
     def test_read_tles_file_logs_source(self):
         """read_tles('tle_file') should log that it's using a file source."""
         with self.assertLogs('lsst.sattle.app.main', level='INFO') as cm:
-            read_tles('tle_file', filename='test_files/satchecker_output.txt')
+            read_tles('tle_file', filename=os.path.join(TEST_FILES_DIR, 'satchecker_output.txt'))
 
         log_output = '\n'.join(cm.output)
         self.assertIn('TLE source: file', log_output)
@@ -413,6 +417,7 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app['tle_catalog_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.app['tle_refresh_status'] = _default_refresh_status()
         self.app['tle_refresh_lock'] = asyncio.Lock()
+        self.app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
 
         self.server = TestServer(self.app)
         self.client = TestClient(self.server)
@@ -462,6 +467,32 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         text = await resp.text()
         self.assertIn('already loaded', text)
+
+    async def test_visit_handler_evicts_oldest_when_full(self):
+        """Oldest cache entry evicted when cache reaches MAX_CACHE_VISITS."""
+        cache = self.app['visit_satellite_cache']
+        for i in range(MAX_CACHE_VISITS):
+            cache[f'old_{i}'] = {
+                'matched_satellites': [[], []],
+                'compute_time': float(i),
+            }
+        self.assertEqual(len(cache), MAX_CACHE_VISITS)
+
+        mock_task = self.app['sattleTask']
+        mock_task.run.return_value = [[], []]
+
+        data = {
+            'visit_id': 'newest_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 200)
+        self.assertIn('newest_visit', cache)
+        self.assertNotIn('old_0', cache)
+        self.assertLessEqual(len(cache), MAX_CACHE_VISITS)
 
     async def test_visit_handler_logs_request(self):
         """visit_handler should log the incoming request data."""
@@ -593,6 +624,9 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tle_count', json_resp)
         self.assertIn('cached_visits', json_resp)
         self.assertIn('tle_refresh_status', json_resp)
+        self.assertEqual(json_resp['cache_max_visits'], MAX_CACHE_VISITS)
+        self.assertIsInstance(json_resp['memory_rss_mb'], float)
+        self.assertGreater(json_resp['memory_rss_mb'], 0)
 
     @patch('lsst.sattle.app.main.read_tles')
     async def test_refresh_tles_success(self, mock_read_tles):
@@ -728,6 +762,55 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
             }
             resp = await self.client.request('PUT', '/visit_cache', json=data)
             self.assertEqual(resp.status, 200)
+
+    # -- Historical catalog lock tests --
+
+    async def test_visit_handler_historical_lock_prevents_duplicate_fetch(self):
+        """Two historical requests for the same visit
+        should only fetch once."""
+        with patch('lsst.sattle.app.main.read_tles') as mock_read:
+            mock_read.return_value = ([], [])
+            mock_task = self.app['sattleTask']
+            mock_task.run.return_value = [[], []]
+
+            data = {
+                'visit_id': 'hist_dup',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            resp1 = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp1.status, 200)
+            resp2 = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp2.status, 200)
+            text2 = await resp2.text()
+            self.assertIn('already loaded', text2)
+            mock_read.assert_called_once()
+
+    @patch('lsst.sattle.app.main.CATALOG_REFRESH_TIMEOUT', 0.01)
+    async def test_visit_handler_historical_timeout_returns_504(self):
+        """Return 504 when historical catalog fetch times out."""
+        import time as time_mod
+
+        def slow_read(*args, **kwargs):
+            time_mod.sleep(1)
+            return ([], [])
+
+        with patch('lsst.sattle.app.main.read_tles', side_effect=slow_read):
+            data = {
+                'visit_id': 'hist_timeout',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            resp = await self.client.request('PUT', '/visit_cache', json=data)
+            self.assertEqual(resp.status, 504)
+            text = await resp.text()
+            self.assertIn('timed out', text)
 
     # -- Catalog age checks on diasource_handler --
 

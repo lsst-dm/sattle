@@ -156,11 +156,11 @@ class FilterSattleTaskTest(unittest.TestCase):
         expected_sat_coords_ra = [[359.5, 0.5, 0.5, 359.5],
                                   [0.5, 359.5, 359.5, 0.5],
                                   [359.5, 359.5, 1.5, 1.5],
-                                  [359.174, 0.119, 1.826, 0.881]]
+                                  [359.293, 0.0, 1.707, 1.0]]
         expected_sat_coords_dec = [[-0.5,  -0.5, 1.5,  1.5],
                                    [1.5,  1.5, -0.5,  -0.5],
                                    [0.5,  -0.5, -0.5,  0.5],
-                                   [-0.191, -0.516, 1.191, 1.516]]
+                                   [0.0, -0.707, 1.0, 1.707]]
 
         tracks = self.satFilterTask.satellite_tracks(width, sat_coords, 0, 0)
         self.assertEqual(len(tracks), 4)
@@ -206,14 +206,14 @@ class FilterSattleTaskTest(unittest.TestCase):
                                 [0.0, 1.0]]])
         corner1, corner2, corner3, corner4 = self.satFilterTask._find_corners(sat_coords, psf)
 
-        expected_corner1 = np.array([[.500,  .500,  359.500, 0.119],
-                            [-.500,  1.50,  .500, -.516]])
-        expected_corner2 = np.array([[359.500,  359.500,  359.500, 359.174],
-                            [-.500,  1.500, -.500, -.191]])
-        expected_corner3 = np.array([[0.5,  0.5,  1.5,  1.826],
-                            [1.5, -0.5,  0.5,  1.191 ]])
-        expected_corner4 = np.array([[359.5, 359.5, 1.5, 0.881],
-                            [1.5, -0.5, -0.5, 1.516]])
+        expected_corner1 = np.array([[.500,  .500,  359.500, 0.0],
+                            [-.500,  1.50,  .500, -.707]])
+        expected_corner2 = np.array([[359.500,  359.500,  359.500, 359.293],
+                            [-.500,  1.500, -.500, 0.0]])
+        expected_corner3 = np.array([[0.5,  0.5,  1.5,  1.707],
+                            [1.5, -0.5,  0.5,  1.0]])
+        expected_corner4 = np.array([[359.5, 359.5, 1.5, 1.0],
+                            [1.5, -0.5, -0.5, 1.707]])
 
         np.allclose(corner1, expected_corner1)
         np.allclose(corner2, expected_corner2)
@@ -368,8 +368,8 @@ class SattleTaskTest(unittest.TestCase):
         self.assertEqual(len(response[1]), 3)
         for entry in response[0]:
             self.assertEqual(len(entry), 2)
-            self.assertIsInstance(entry[0], np.float64)
-            self.assertIsInstance(entry[1], np.float64)
+            self.assertIsInstance(entry[0], float)
+            self.assertIsInstance(entry[1], float)
 
 
 class Alpha5SattleTest(unittest.TestCase):

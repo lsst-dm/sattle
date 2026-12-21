@@ -25,6 +25,7 @@ from aiohttp import web
 from time import time
 import logging
 import os
+import resource
 import requests
 import logging.config
 from astropy.time import Time, TimeDelta
@@ -44,6 +45,7 @@ CATALOG_REFRESH_INTERVAL = 3600   # 1 hour between refresh attempts
 CATALOG_REFRESH_TIMEOUT = 600     # 10 minutes max per refresh attempt
 CATALOG_AGE_WARNING_HOURS = 24
 CATALOG_AGE_ERROR_HOURS = 72      # 3 days
+MAX_CACHE_VISITS = 1000
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,22 @@ def _default_refresh_status():
         'refresh_success_count': 0,
         'refresh_failure_count': 0,
     }
+
+
+def _evict_oldest_visits(cache, max_size):
+    """Evict the oldest cache entries when the cache exceeds max_size."""
+    if len(cache) < max_size:
+        return 0
+    entries = sorted(
+        cache.items(),
+        key=lambda item: item[1].get('compute_time', 0),
+    )
+    evict_count = len(cache) - max_size + 1
+    for visit_id, _ in entries[:evict_count]:
+        cache.pop(visit_id, None)
+    logger.warning(f"Cache eviction: removed {evict_count} oldest entries, "
+                   f"{len(cache)} remaining (limit {max_size})")
+    return evict_count
 
 
 def _startup_self_test():
@@ -340,15 +358,13 @@ def read_tles(tle_source, filename=None, write_file=False, params=None, date=Non
 
         if date:
             satellite_tles = {}
+            long_delta = 0
+            short_delta = 0
+            total_delta = 0.0
+            long_delta_val = 0.0
+            short_delta_val = 0.0
 
             for line1, line2 in tle_entries:
-                # Reset counters
-                long_delta = 0
-                short_delta = 0
-                total_delta = 0.0
-                long_delta_val = 0.0
-                short_delta_val = 0.0
-
                 # Get satellite number from TLE (columns 3-7 in line 1)
                 sat_num = line1[2:7]
                 epoch_time = Time(tle_time_to_jd(line1[18:32]), format='jd', scale='utc')
@@ -404,7 +420,8 @@ def read_tles(tle_source, filename=None, write_file=False, params=None, date=Non
         logger.info("The total number of satellites is " + str(len(tles)))
         logger.info("The number of satellites with long time deltas is " + str(long_delta))
         logger.info("The number of satellites with short time deltas is " + str(short_delta))
-        logger.info("The average time delta of the satellite tles is " + str(total_delta / len(tles)))
+        if len(tles) > 0:
+            logger.info("The average time delta of the satellite tles is " + str(total_delta / len(tles)))
         if long_delta > 0:
             logger.info("The average long time delta is " + str(long_delta_val / long_delta))
         if short_delta > 0:
@@ -433,7 +450,8 @@ class TLE:
         return f"TLE(line1='{self.line1}', line2='{self.line2}')"
 
 
-async def cache_update(visit_satellite_cache, tles, force_update=None):
+async def cache_update(visit_satellite_cache, tles, force_update=None,
+                       historical_catalog_locks=None):
     """Main loop that clears the cache according to the clock."""
     interval = 10  # seconds
     expire_cache_time_min = 10080  # minutes (7 days)
@@ -451,6 +469,13 @@ async def cache_update(visit_satellite_cache, tles, force_update=None):
             ]
             for visit_id in expired:
                 visit_satellite_cache.pop(visit_id, None)
+
+            _evict_oldest_visits(visit_satellite_cache, MAX_CACHE_VISITS)
+
+            if historical_catalog_locks is not None:
+                for key in list(historical_catalog_locks.keys()):
+                    if not historical_catalog_locks[key].locked():
+                        del historical_catalog_locks[key]
 
         except Exception as e:
             # So you can observe on disconnects and such.
@@ -570,9 +595,12 @@ async def health_handler(request):
         health_status = "healthy"
         http_status = 200
 
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return web.json_response({
         "status": health_status,
         "cached_visits": len(cache),
+        "cache_max_visits": MAX_CACHE_VISITS,
+        "memory_rss_mb": round(rss_kb / 1024, 1),
         "tle_catalog_timestamp": request.app.get('tle_catalog_timestamp'),
         "tle_catalog_age_hours": round(age, 1) if age is not None else None,
         "tle_refresh_status": request.app.get('tle_refresh_status'),
@@ -671,7 +699,17 @@ async def visit_handler(request):
     try:
         # Used if re-running a pipeline on previous visits
         if is_historical:
-            tles, tles_age = read_tles('catalog', date=str(data['exposure_start_mjd']), all_cats=ALL_CATS)
+            date_key = str(data['exposure_start_mjd'])
+            lock = request.app['historical_catalog_locks'][date_key]
+            async with lock:
+                if cache_key in cache:
+                    msg = f"Visit {data['visit_id']} already loaded."
+                    return web.Response(status=200, text=msg)
+                tles, tles_age = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        read_tles, 'catalog', date=date_key, all_cats=ALL_CATS),
+                    timeout=CATALOG_REFRESH_TIMEOUT,
+                )
             logger.info(f"Using historical catalog: date={data['exposure_start_mjd']}")
         else:
             tles = request.app['tles']
@@ -685,10 +723,16 @@ async def visit_handler(request):
                                             tles=tles,
                                             tles_age=tles_age)  # boresight and time
 
+        _evict_oldest_visits(cache, MAX_CACHE_VISITS)
         cache[cache_key]['matched_satellites'] = matched_satellites
         cache[cache_key]['compute_time'] = time()
         cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
 
+    except asyncio.TimeoutError:
+        msg = (f"Historical catalog fetch timed out after "
+               f"{CATALOG_REFRESH_TIMEOUT}s")
+        logger.error(msg)
+        return web.Response(status=504, text=msg)
     except Exception as e:
         # So you can observe on disconnects and such.
         logger.exception(e)
@@ -772,16 +816,30 @@ async def diasource_handler(request):
     return response
 
 
-async def build_server(address, port, visit_satellite_cache, tles, tles_age,
-                       sattleTask, tle_catalog_timestamp):
-    # For most applications -- those with one event loop --
-    # you don't need to pass around a loop object. At anytime,
-    # you can retrieve it with a call to asyncio.get_event_loop().
-    # Internally, aiohttp uses this pattern a lot. But, sometimes
-    # "explicit is better than implicit." (At other times, it's
-    # noise.)
-    loop = asyncio.get_event_loop()
-    app = web.Application(loop=loop, client_max_size=40 * 1024 * 1024)
+async def start_background_tasks(app):
+    """Start background tasks when the app starts."""
+    app['cache_update_task'] = asyncio.create_task(
+        cache_update(app['visit_satellite_cache'], app['tles'],
+                     historical_catalog_locks=app['historical_catalog_locks']))
+    app['tle_update_task'] = asyncio.create_task(tle_update(app))
+
+
+async def cleanup_background_tasks(app):
+    """Cancel background tasks on shutdown."""
+    for key in ('cache_update_task', 'tle_update_task'):
+        task = app.get(key)
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+def create_app(visit_satellite_cache, tles, tles_age,
+               sattleTask, tle_catalog_timestamp):
+    """Build and return the aiohttp Application."""
+    app = web.Application(client_max_size=40 * 1024 * 1024)
     app.router.add_route('GET', "/health", health_handler)
     app.router.add_route('PUT', "/visit_cache", visit_handler)
     app.router.add_route('GET', "/visit_cache", get_cache_handler)
@@ -795,9 +853,12 @@ async def build_server(address, port, visit_satellite_cache, tles, tles_age,
     app['tle_catalog_timestamp'] = tle_catalog_timestamp
     app['tle_refresh_status'] = _default_refresh_status()
     app['tle_refresh_lock'] = asyncio.Lock()
+    app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
 
-    server = await loop.create_server(app.make_handler(), address, port)
-    return server, app
+    app.on_startup.append(start_background_tasks)
+    app.on_cleanup.append(cleanup_background_tasks)
+
+    return app
 
 
 def main():
@@ -805,28 +866,19 @@ def main():
 
     _startup_self_test()
 
-    HOST = '0.0.0.0'
-    PORT = 9999
-
     visit_satellite_cache = defaultdict(dict)
     # Current catalog will always be loaded.
-    tles, tles_age = read_tles('catalog', all_cats=ALL_CATS)
-    tle_catalog_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        tles, tles_age = read_tles('catalog', all_cats=ALL_CATS)
+        tle_catalog_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    except Exception:
+        logger.exception("Initial TLE catalog fetch failed; "
+                         "starting with empty catalog, background refresh will retry")
+        tles, tles_age = [], []
+        tle_catalog_timestamp = None
     sattleTask = sattlePy.SattleTask()
 
-    loop = asyncio.get_event_loop()
-    _, app = loop.run_until_complete(
-        build_server(HOST, PORT, visit_satellite_cache, tles, tles_age,
-                     sattleTask, tle_catalog_timestamp))
+    app = create_app(visit_satellite_cache, tles, tles_age,
+                     sattleTask, tle_catalog_timestamp)
     logger.info("Server ready!")
-
-    task = loop.create_task(cache_update(visit_satellite_cache, tles, tles_age)) # noqa
-    tle_task = loop.create_task(tle_update(app)) # noqa
-    try:
-        loop.run_forever()
-    except KeyboardInterrupt:
-        logger.info("Shutting Down!")
-        # Canceling pending tasks and stopping the loop
-        asyncio.gather(*asyncio.all_tasks()).cancel()
-        loop.stop()
-        loop.close()
+    web.run_app(app, host='0.0.0.0', port=9999)

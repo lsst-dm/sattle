@@ -19,6 +19,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import asyncio
 import datetime
 import json
 import os
@@ -30,6 +31,8 @@ from astropy.time import Time, TimeDelta
 
 from lsst.sattle.app.main import (
     TLE,
+    MAX_CACHE_VISITS,
+    _evict_oldest_visits,
     format_date_for_catalog,
     get_cache_handler,
     get_current_tle_time,
@@ -280,6 +283,54 @@ class TestReadTlesFile(unittest.TestCase):
             read_tles('invalid_source')
 
 
+class TestEvictOldestVisits(unittest.TestCase):
+    """Tests for the _evict_oldest_visits function."""
+
+    def test_no_eviction_under_limit(self):
+        """No entries removed when cache is below max_size."""
+        cache = {
+            'v1': {'compute_time': 100},
+            'v2': {'compute_time': 200},
+        }
+        evicted = _evict_oldest_visits(cache, 5)
+        self.assertEqual(evicted, 0)
+        self.assertEqual(len(cache), 2)
+
+    def test_evicts_oldest_at_limit(self):
+        """Oldest entry removed when cache reaches max_size."""
+        cache = {
+            'v1': {'compute_time': 100},
+            'v2': {'compute_time': 200},
+            'v3': {'compute_time': 300},
+        }
+        evicted = _evict_oldest_visits(cache, 3)
+        self.assertEqual(evicted, 1)
+        self.assertNotIn('v1', cache)
+        self.assertIn('v2', cache)
+        self.assertIn('v3', cache)
+
+    def test_evicts_multiple_when_over_limit(self):
+        """Multiple oldest entries removed when cache exceeds max_size."""
+        cache = {
+            'v1': {'compute_time': 100},
+            'v2': {'compute_time': 200},
+            'v3': {'compute_time': 300},
+            'v4': {'compute_time': 400},
+            'v5': {'compute_time': 500},
+        }
+        evicted = _evict_oldest_visits(cache, 3)
+        self.assertEqual(evicted, 3)
+        self.assertEqual(len(cache), 2)
+        self.assertIn('v4', cache)
+        self.assertIn('v5', cache)
+
+    def test_empty_cache_no_eviction(self):
+        """Empty cache should not cause errors."""
+        cache = {}
+        evicted = _evict_oldest_visits(cache, 5)
+        self.assertEqual(evicted, 0)
+
+
 class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
     """Tests for the visit_handler function."""
 
@@ -293,6 +344,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'tles': tles or [],
             'tles_age': tles_age or [],
             'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'historical_catalog_locks': defaultdict(asyncio.Lock),
         }
 
     def _make_request(self, body, app_data):
@@ -364,6 +416,30 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             response = await visit_handler(request)
         self.assertEqual(response.status, 200)
         self.assertIn(f"{visit_id}_historical", cache)
+
+    async def test_visit_handler_evicts_oldest_when_cache_full(self):
+        """When cache is at MAX_CACHE_VISITS, oldest entry is evicted."""
+        cache = defaultdict(dict)
+        for i in range(MAX_CACHE_VISITS):
+            cache[f'old_visit_{i}'] = {
+                'matched_satellites': [[], []],
+                'compute_time': float(i),
+            }
+        self.assertEqual(len(cache), MAX_CACHE_VISITS)
+
+        body = {
+            'visit_id': 'new_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        request = self._make_request(body, self._make_app(cache=cache))
+        response = await visit_handler(request)
+        self.assertEqual(response.status, 200)
+        self.assertIn('new_visit', cache)
+        self.assertNotIn('old_visit_0', cache)
+        self.assertLessEqual(len(cache), MAX_CACHE_VISITS)
 
 
 class TestDiasourceHandler(unittest.IsolatedAsyncioTestCase):
@@ -466,6 +542,8 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body['status'], 'healthy')
         self.assertEqual(body['cached_visits'], 2)
         self.assertIsNotNone(body['tle_catalog_age_hours'])
+        self.assertEqual(body['cache_max_visits'], MAX_CACHE_VISITS)
+        self.assertIsInstance(body['memory_rss_mb'], float)
 
     @patch('lsst.sattle.app.main._startup_self_test')
     async def test_degraded_returns_200(self, mock_self_test):

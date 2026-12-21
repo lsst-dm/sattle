@@ -151,8 +151,8 @@ class SattleTask:
             out = sattle.calc_sat(inputs, tle)
 
             if any(out.ra) and any(out.dec):
-                satellite_positions[0].append(list(out.ra))
-                satellite_positions[1].append(list(out.dec))
+                satellite_positions[0].append([float(v) for v in out.ra])
+                satellite_positions[1].append([float(v) for v in out.dec])
                 unique_satellites.add(tle.norad_number)
                 if tles_age:
                     age_list.append([tle.norad_number, tles_age[i]])
@@ -251,6 +251,11 @@ class SattleFilterTask:
 
             # Generate satellite track polygons
             satellite_tracks = self.satellite_tracks(track_width, sat_coords, visit_id, detector_id)
+
+            if len(satellite_tracks) == 0:
+                logger.warning(f"All satellite track polygons failed to construct "
+                               f"for visit {visit_id}, detector {detector_id}")
+                return source_ids
 
             # Check for intersections and get allowed IDs
             id_allow_list = self._check_tracks(bbox_sph_coords, satellite_tracks, source_ids)
@@ -372,7 +377,7 @@ class SattleFilterTask:
         # and vertical paths
         diagonal = np.arange(len(x1))[mask]
 
-        perpendicular_slope = -1 / (y2[diagonal] - y1[diagonal]) / (x2[diagonal] - x1[diagonal])
+        perpendicular_slope = -(x2[diagonal] - x1[diagonal]) / (y2[diagonal] - y1[diagonal])
 
         # Find two points on the perpendicular line
         # Expand to make a perpendicular line of length x
