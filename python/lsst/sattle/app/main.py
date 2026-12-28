@@ -484,7 +484,11 @@ async def tle_update(app):
     while True:
         status = app['tle_refresh_status']
         try:
-            await asyncio.sleep(CATALOG_REFRESH_INTERVAL)
+            # Retry quickly when catalog is missing, otherwise hourly
+            if app.get('tle_catalog_timestamp') is None:
+                await asyncio.sleep(60)
+            else:
+                await asyncio.sleep(CATALOG_REFRESH_INTERVAL)
             if app['tle_refresh_lock'].locked():
                 logger.info("Skipping hourly TLE refresh, a refresh is already in progress")
                 continue
@@ -594,7 +598,7 @@ async def health_handler(request):
         "status": health_status,
         "cached_visits": len(cache),
         "cache_max_visits": MAX_CACHE_VISITS,
-        "memory_rss_mb": round(rss_kb / 1024, 1),
+        "memory_peak_rss_mb": round(rss_kb / 1024, 1),
         "tle_catalog_timestamp": request.app.get('tle_catalog_timestamp'),
         "tle_catalog_age_hours": round(age, 1) if age is not None else None,
         "tle_refresh_status": request.app.get('tle_refresh_status'),
