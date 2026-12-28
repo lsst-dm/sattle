@@ -450,8 +450,7 @@ class TLE:
         return f"TLE(line1='{self.line1}', line2='{self.line2}')"
 
 
-async def cache_update(visit_satellite_cache, tles, force_update=None,
-                       historical_catalog_locks=None):
+async def cache_update(visit_satellite_cache, tles, force_update=None):
     """Main loop that clears the cache according to the clock."""
     interval = 10  # seconds
     expire_cache_time_min = 10080  # minutes (7 days)
@@ -471,11 +470,6 @@ async def cache_update(visit_satellite_cache, tles, force_update=None,
                 visit_satellite_cache.pop(visit_id, None)
 
             _evict_oldest_visits(visit_satellite_cache, MAX_CACHE_VISITS)
-
-            if historical_catalog_locks is not None:
-                for key in list(historical_catalog_locks.keys()):
-                    if not historical_catalog_locks[key].locked():
-                        del historical_catalog_locks[key]
 
         except Exception as e:
             # So you can observe on disconnects and such.
@@ -700,8 +694,7 @@ async def visit_handler(request):
         # Used if re-running a pipeline on previous visits
         if is_historical:
             date_key = str(data['exposure_start_mjd'])
-            lock = request.app['historical_catalog_locks'][date_key]
-            async with lock:
+            async with request.app['historical_catalog_lock']:
                 if cache_key in cache:
                     msg = f"Visit {data['visit_id']} already loaded."
                     return web.Response(status=200, text=msg)
@@ -710,23 +703,38 @@ async def visit_handler(request):
                         read_tles, 'catalog', date=date_key, all_cats=ALL_CATS),
                     timeout=CATALOG_REFRESH_TIMEOUT,
                 )
-            logger.info(f"Using historical catalog: date={data['exposure_start_mjd']}")
+                logger.info(f"Using historical catalog: date={data['exposure_start_mjd']}")
+
+                matched_satellites = sattleTask.run(
+                    visit_id=data['visit_id'],
+                    exposure_start_mjd=data['exposure_start_mjd'],
+                    exposure_end_mjd=data['exposure_end_mjd'],
+                    boresight_ra=data['boresight_ra'],
+                    boresight_dec=data['boresight_dec'],
+                    tles=tles,
+                    tles_age=tles_age)
+
+                _evict_oldest_visits(cache, MAX_CACHE_VISITS)
+                cache[cache_key]['matched_satellites'] = matched_satellites
+                cache[cache_key]['compute_time'] = time()
+                cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
         else:
             tles = request.app['tles']
             tles_age = request.app['tles_age']
 
-        matched_satellites = sattleTask.run(visit_id=data['visit_id'],
-                                            exposure_start_mjd=data['exposure_start_mjd'],
-                                            exposure_end_mjd=data['exposure_end_mjd'],
-                                            boresight_ra=data['boresight_ra'],
-                                            boresight_dec=data['boresight_dec'],
-                                            tles=tles,
-                                            tles_age=tles_age)  # boresight and time
+            matched_satellites = sattleTask.run(
+                visit_id=data['visit_id'],
+                exposure_start_mjd=data['exposure_start_mjd'],
+                exposure_end_mjd=data['exposure_end_mjd'],
+                boresight_ra=data['boresight_ra'],
+                boresight_dec=data['boresight_dec'],
+                tles=tles,
+                tles_age=tles_age)
 
-        _evict_oldest_visits(cache, MAX_CACHE_VISITS)
-        cache[cache_key]['matched_satellites'] = matched_satellites
-        cache[cache_key]['compute_time'] = time()
-        cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
+            _evict_oldest_visits(cache, MAX_CACHE_VISITS)
+            cache[cache_key]['matched_satellites'] = matched_satellites
+            cache[cache_key]['compute_time'] = time()
+            cache[cache_key]['tle_catalog_timestamp'] = request.app.get('tle_catalog_timestamp')
 
     except asyncio.TimeoutError:
         msg = (f"Historical catalog fetch timed out after "
@@ -819,8 +827,7 @@ async def diasource_handler(request):
 async def start_background_tasks(app):
     """Start background tasks when the app starts."""
     app['cache_update_task'] = asyncio.create_task(
-        cache_update(app['visit_satellite_cache'], app['tles'],
-                     historical_catalog_locks=app['historical_catalog_locks']))
+        cache_update(app['visit_satellite_cache'], app['tles']))
     app['tle_update_task'] = asyncio.create_task(tle_update(app))
 
 
@@ -853,7 +860,7 @@ def create_app(visit_satellite_cache, tles, tles_age,
     app['tle_catalog_timestamp'] = tle_catalog_timestamp
     app['tle_refresh_status'] = _default_refresh_status()
     app['tle_refresh_lock'] = asyncio.Lock()
-    app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
+    app['historical_catalog_lock'] = asyncio.Lock()
 
     app.on_startup.append(start_background_tasks)
     app.on_cleanup.append(cleanup_background_tasks)
