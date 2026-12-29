@@ -417,7 +417,7 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app['tle_catalog_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.app['tle_refresh_status'] = _default_refresh_status()
         self.app['tle_refresh_lock'] = asyncio.Lock()
-        self.app['historical_catalog_locks'] = defaultdict(asyncio.Lock)
+        self.app['historical_catalog_lock'] = asyncio.Lock()
 
         self.server = TestServer(self.app)
         self.client = TestClient(self.server)
@@ -625,8 +625,8 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn('cached_visits', json_resp)
         self.assertIn('tle_refresh_status', json_resp)
         self.assertEqual(json_resp['cache_max_visits'], MAX_CACHE_VISITS)
-        self.assertIsInstance(json_resp['memory_rss_mb'], float)
-        self.assertGreater(json_resp['memory_rss_mb'], 0)
+        self.assertIsInstance(json_resp['memory_peak_rss_mb'], float)
+        self.assertGreater(json_resp['memory_peak_rss_mb'], 0)
 
     @patch('lsst.sattle.app.main.read_tles')
     async def test_refresh_tles_success(self, mock_read_tles):
@@ -766,10 +766,16 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
     # -- Historical catalog lock tests --
 
     async def test_visit_handler_historical_lock_prevents_duplicate_fetch(self):
-        """Two historical requests for the same visit
-        should only fetch once."""
+        """Concurrent historical requests for the same visit
+        should only fetch the catalog once."""
+        import time as time_mod
+
         with patch('lsst.sattle.app.main.read_tles') as mock_read:
-            mock_read.return_value = ([], [])
+            def slow_read(*args, **kwargs):
+                time_mod.sleep(0.1)
+                return ([], [])
+
+            mock_read.side_effect = slow_read
             mock_task = self.app['sattleTask']
             mock_task.run.return_value = [[], []]
 
@@ -781,12 +787,18 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
                 'boresight_dec': 7.0,
                 'historical': True,
             }
-            resp1 = await self.client.request('PUT', '/visit_cache', json=data)
+            resp1, resp2 = await asyncio.gather(
+                self.client.request('PUT', '/visit_cache', json=data),
+                self.client.request('PUT', '/visit_cache', json=data),
+            )
             self.assertEqual(resp1.status, 200)
-            resp2 = await self.client.request('PUT', '/visit_cache', json=data)
             self.assertEqual(resp2.status, 200)
+            text1 = await resp1.text()
             text2 = await resp2.text()
-            self.assertIn('already loaded', text2)
+            already_loaded = [t for t in (text1, text2)
+                              if 'already loaded' in t]
+            self.assertEqual(len(already_loaded), 1,
+                             "Exactly one request should hit the cache")
             mock_read.assert_called_once()
 
     @patch('lsst.sattle.app.main.CATALOG_REFRESH_TIMEOUT', 0.01)

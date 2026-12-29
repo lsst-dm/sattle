@@ -344,7 +344,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'tles': tles or [],
             'tles_age': tles_age or [],
             'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            'historical_catalog_locks': defaultdict(asyncio.Lock),
+            'historical_catalog_lock': asyncio.Lock(),
         }
 
     def _make_request(self, body, app_data):
@@ -543,7 +543,7 @@ class TestHealthHandler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body['cached_visits'], 2)
         self.assertIsNotNone(body['tle_catalog_age_hours'])
         self.assertEqual(body['cache_max_visits'], MAX_CACHE_VISITS)
-        self.assertIsInstance(body['memory_rss_mb'], float)
+        self.assertIsInstance(body['memory_peak_rss_mb'], float)
 
     @patch('lsst.sattle.app.main._startup_self_test')
     async def test_degraded_returns_200(self, mock_self_test):

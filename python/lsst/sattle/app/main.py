@@ -45,7 +45,7 @@ CATALOG_REFRESH_INTERVAL = 3600   # 1 hour between refresh attempts
 CATALOG_REFRESH_TIMEOUT = 600     # 10 minutes max per refresh attempt
 CATALOG_AGE_WARNING_HOURS = 24
 CATALOG_AGE_ERROR_HOURS = 72      # 3 days
-MAX_CACHE_VISITS = 1000
+MAX_CACHE_VISITS = 4000
 logger = logging.getLogger(__name__)
 
 
