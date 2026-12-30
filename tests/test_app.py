@@ -453,7 +453,8 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn('test_visit_1', self.app['visit_satellite_cache'])
 
     async def test_visit_handler_already_cached(self):
-        """Return 200 with 'already loaded' if the visit is cached with current catalog."""
+        """Return 200 with 'already loaded' if the visit
+        is cached with current catalog."""
         self.app['visit_satellite_cache']['cached_visit'] = {
             'matched_satellites': [],
             'tle_catalog_timestamp': self.app['tle_catalog_timestamp'],
@@ -905,6 +906,55 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(already_loaded), 1,
                              "Exactly one request should hit the cache")
             mock_read.assert_called_once()
+
+    async def test_visit_handler_historical_lock_serializes_different_visits(self):
+        """Concurrent historical requests for different visits
+        are serialized by the global lock."""
+        import time as time_mod
+
+        call_times = []
+
+        with patch('lsst.sattle.app.main.read_tles') as mock_read:
+            def slow_read(*args, **kwargs):
+                call_times.append(time_mod.monotonic())
+                time_mod.sleep(0.2)
+                return ([], [])
+
+            mock_read.side_effect = slow_read
+            mock_task = self.app['sattleTask']
+            mock_task.run.return_value = [[], []]
+
+            data1 = {
+                'visit_id': 'hist_a',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            data2 = {
+                'visit_id': 'hist_b',
+                'exposure_start_mjd': 60641.0,
+                'exposure_end_mjd': 60641.001,
+                'boresight_ra': 38.0,
+                'boresight_dec': 7.0,
+                'historical': True,
+            }
+            resp1, resp2 = await asyncio.gather(
+                self.client.request(
+                    'PUT', '/visit_cache', json=data1),
+                self.client.request(
+                    'PUT', '/visit_cache', json=data2),
+            )
+            self.assertEqual(resp1.status, 200)
+            self.assertEqual(resp2.status, 200)
+            # Both different visits require their own fetch
+            self.assertEqual(mock_read.call_count, 2)
+            # Second call should start after first finishes
+            # (serialized by the lock)
+            self.assertGreaterEqual(
+                call_times[1] - call_times[0], 0.15,
+                "Second fetch should wait for the lock")
 
     @patch('lsst.sattle.app.main.CATALOG_REFRESH_TIMEOUT', 0.01)
     async def test_visit_handler_historical_timeout_returns_504(self):
