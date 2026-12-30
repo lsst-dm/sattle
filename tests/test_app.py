@@ -453,8 +453,11 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn('test_visit_1', self.app['visit_satellite_cache'])
 
     async def test_visit_handler_already_cached(self):
-        """Return 200 with 'already loaded' if the visit is cached."""
-        self.app['visit_satellite_cache']['cached_visit'] = {'matched_satellites': []}
+        """Return 200 with 'already loaded' if the visit is cached with current catalog."""
+        self.app['visit_satellite_cache']['cached_visit'] = {
+            'matched_satellites': [],
+            'tle_catalog_timestamp': self.app['tle_catalog_timestamp'],
+        }
 
         data = {
             'visit_id': 'cached_visit',
@@ -467,6 +470,104 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         text = await resp.text()
         self.assertIn('already loaded', text)
+
+    async def test_visit_handler_recomputes_when_newer_catalog(self):
+        """Recompute cached visit when a newer fresh catalog is available."""
+        old_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=2)
+        ).isoformat()
+        self.app['visit_satellite_cache']['recomp_visit'] = {
+            'matched_satellites': [],
+            'compute_time': 0.0,
+            'tle_catalog_timestamp': old_ts,
+        }
+        # App has a newer catalog (set in setUp, ~now)
+        mock_task = self.app['sattleTask']
+        mock_task.run.return_value = [[], []]
+
+        data = {
+            'visit_id': 'recomp_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 200)
+        text = await resp.text()
+        self.assertIn('cached satellites', text.lower())
+        mock_task.run.assert_called_once()
+
+    async def test_visit_handler_cached_stale_no_newer_returns_503(self):
+        """Return 503 when cached catalog is stale and no newer catalog exists."""
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=100)
+        ).isoformat()
+        self.app['visit_satellite_cache']['stale_visit'] = {
+            'matched_satellites': [],
+            'tle_catalog_timestamp': stale_ts,
+        }
+        # App catalog is also stale
+        self.app['tle_catalog_timestamp'] = stale_ts
+
+        data = {
+            'visit_id': 'stale_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 503)
+        text = await resp.text()
+        self.assertIn('stale', text.lower())
+
+    async def test_visit_handler_cached_historical_skips_staleness_check(self):
+        """Historical cached visits return 200 without checking catalog age."""
+        stale_ts = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(hours=100)
+        ).isoformat()
+        self.app['visit_satellite_cache']['hist_visit_historical'] = {
+            'matched_satellites': [],
+            'tle_catalog_timestamp': stale_ts,
+        }
+
+        data = {
+            'visit_id': 'hist_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+            'historical': True,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 200)
+        text = await resp.text()
+        self.assertIn('already loaded', text)
+
+    async def test_visit_handler_cached_no_timestamp_recomputes(self):
+        """Recompute when cached entry has no tle_catalog_timestamp."""
+        self.app['visit_satellite_cache']['no_ts_visit'] = {
+            'matched_satellites': [],
+        }
+        mock_task = self.app['sattleTask']
+        mock_task.run.return_value = [[], []]
+
+        data = {
+            'visit_id': 'no_ts_visit',
+            'exposure_start_mjd': 60641.0,
+            'exposure_end_mjd': 60641.001,
+            'boresight_ra': 38.0,
+            'boresight_dec': 7.0,
+        }
+        resp = await self.client.request('PUT', '/visit_cache', json=data)
+        self.assertEqual(resp.status, 200)
+        text = await resp.text()
+        self.assertIn('cached satellites', text.lower())
+        mock_task.run.assert_called_once()
 
     async def test_visit_handler_evicts_oldest_when_full(self):
         """Oldest cache entry evicted when cache reaches MAX_CACHE_VISITS."""

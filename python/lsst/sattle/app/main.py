@@ -678,8 +678,29 @@ async def visit_handler(request):
     cache_key = f"{data['visit_id']}_historical" if is_historical else data['visit_id']
 
     if cache_key in cache:
-        msg = f"Visit {data['visit_id']} already loaded."
-        return web.Response(status=200, text=msg)
+        if is_historical:
+            msg = f"Visit {data['visit_id']} already loaded."
+            return web.Response(status=200, text=msg)
+
+        cached_ts = cache[cache_key].get('tle_catalog_timestamp')
+        current_ts = request.app.get('tle_catalog_timestamp')
+        current_age = _catalog_age_hours(current_ts)
+        cached_age = _catalog_age_hours(cached_ts)
+
+        # Recompute only if the app has a fresh catalog newer than the cached one
+        newer_catalog = (
+            current_age is not None
+            and current_age <= CATALOG_AGE_ERROR_HOURS
+            and (cached_ts is None or current_ts > cached_ts)
+        )
+        if not newer_catalog:
+            if cached_age is not None and cached_age <= CATALOG_AGE_ERROR_HOURS:
+                msg = f"Visit {data['visit_id']} already loaded."
+                return web.Response(status=200, text=msg)
+            msg = "Cached visit has a stale TLE catalog; no usable newer catalog is available."
+            return web.Response(status=503, text=msg)
+        logger.info(f"Recomputing visit {data['visit_id']}: "
+                    f"cached catalog={cached_ts}, current catalog={current_ts}")
 
     catalog_warning = None
     if not is_historical:
