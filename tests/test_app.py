@@ -500,7 +500,11 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         mock_task.run.assert_called_once()
 
     async def test_visit_handler_cached_stale_no_newer_returns_503(self):
-        """Return 503 when cached catalog is stale and no newer catalog exists."""
+        """Return 503 when cached catalog is stale and no newer catalog exists.
+
+        The upfront catalog freshness check catches this before the cache
+        logic is reached.
+        """
         stale_ts = (
             datetime.datetime.now(datetime.timezone.utc)
             - datetime.timedelta(hours=100)
