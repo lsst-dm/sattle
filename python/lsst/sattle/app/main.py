@@ -427,6 +427,11 @@ def read_tles(tle_source, filename=None, write_file=False, params=None, date=Non
         if short_delta > 0:
             logger.info("The average short time delta is " + str(short_delta_val / short_delta))
 
+        if not tles:
+            raise ValueError(
+                "No valid TLEs after catalog fetch and "
+                "deduplication. Check catalog sources.")
+
     else:
         raise ValueError(f"Invalid tle_source: {tle_source}. Please "
                          f"provide TLE source (catalog, sat_code, tle_file)")
