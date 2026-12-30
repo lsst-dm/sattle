@@ -677,31 +677,9 @@ async def visit_handler(request):
     is_historical = data.get('historical', False)
     cache_key = f"{data['visit_id']}_historical" if is_historical else data['visit_id']
 
-    if cache_key in cache:
-        if is_historical:
-            msg = f"Visit {data['visit_id']} already loaded."
-            return web.Response(status=200, text=msg)
-
-        cached_ts = cache[cache_key].get('tle_catalog_timestamp')
-        current_ts = request.app.get('tle_catalog_timestamp')
-        current_age = _catalog_age_hours(current_ts)
-        cached_age = _catalog_age_hours(cached_ts)
-
-        # Recompute only if the app has a fresh catalog newer than the cached one
-        newer_catalog = (
-            current_age is not None
-            and current_age <= CATALOG_AGE_ERROR_HOURS
-            and (cached_ts is None or current_ts > cached_ts)
-        )
-        if not newer_catalog:
-            if cached_age is not None and cached_age <= CATALOG_AGE_ERROR_HOURS:
-                msg = f"Visit {data['visit_id']} already loaded."
-                return web.Response(status=200, text=msg)
-            msg = "Cached visit has a stale TLE catalog; no usable newer catalog is available."
-            return web.Response(status=503, text=msg)
-        logger.info(f"Recomputing visit {data['visit_id']}: "
-                    f"cached catalog={cached_ts}, current catalog={current_ts}")
-
+    # Check catalog freshness once for all non-historical visits, before
+    # cache logic.  Historical visits fetch their own date-specific catalog
+    # so they skip this check.
     catalog_warning = None
     if not is_historical:
         age = _catalog_age_hours(request.app.get('tle_catalog_timestamp'))
@@ -714,6 +692,27 @@ async def visit_handler(request):
         if age > CATALOG_AGE_WARNING_HOURS:
             catalog_warning = f'199 sattle "TLE catalog is {age:.1f}h old"'
             logger.warning(f"TLE catalog is {age:.1f}h old")
+
+    if cache_key in cache:
+        if is_historical:
+            msg = f"Visit {data['visit_id']} already loaded."
+            return web.Response(status=200, text=msg)
+
+        # Check cache catalog timestamp vs the current catalog timestamp.
+        # Catalog freshness is already verified above, so we only need to
+        # compare timestamps to decide whether to recompute.
+        cached_ts = cache[cache_key].get('tle_catalog_timestamp')
+        current_ts = request.app.get('tle_catalog_timestamp')
+
+        # Recompute only if the app has a catalog newer than the cached one
+        newer_catalog = (cached_ts is None or current_ts > cached_ts)
+        # If there is not a newer catalog, no need to recompute for current
+        # visits
+        if not newer_catalog:
+            msg = f"Visit {data['visit_id']} already loaded."
+            return web.Response(status=200, text=msg)
+        logger.info(f"Recomputing visit {data['visit_id']}: "
+                    f"cached catalog={cached_ts}, current catalog={current_ts}")
 
     try:
         # Used if re-running a pipeline on previous visits
