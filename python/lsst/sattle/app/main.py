@@ -751,6 +751,12 @@ async def visit_handler(request):
             tles = request.app['tles']
             tles_age = request.app['tles_age']
 
+            if not tles:
+                msg = ("No TLE catalog loaded. "
+                       "Refresh the catalog and retry.")
+                logger.error(msg)
+                return web.Response(status=503, text=msg)
+
             matched_satellites = sattleTask.run(
                 visit_id=data['visit_id'],
                 exposure_start_mjd=data['exposure_start_mjd'],
@@ -773,8 +779,7 @@ async def visit_handler(request):
     except Exception as e:
         # So you can observe on disconnects and such.
         logger.exception(e)
-        # TODO: pass exception text
-        msg = 'failed to compute'
+        msg = f"Failed to compute: {e}"
         return web.Response(status=500, text=msg)
     msg = f"Succesfully cached satellites for visit {cache_key}"
     logger.info(msg)
