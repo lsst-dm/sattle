@@ -411,8 +411,9 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_route('POST', '/refresh_tles', refresh_tles_handler)
 
         self.app['visit_satellite_cache'] = defaultdict(dict)
-        self.app['tles'] = []
-        self.app['tles_age'] = []
+        self.app['tles'] = [TLE('1 25544U 98067A   24001.50000000',
+                                '2 25544  51.6432 297.8030')]
+        self.app['tles_age'] = [0.0]
         self.app['sattleTask'] = MagicMock()
         self.app['tle_catalog_timestamp'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.app['tle_refresh_status'] = _default_refresh_status()

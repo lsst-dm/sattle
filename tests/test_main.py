@@ -338,11 +338,13 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
         """Create a mock app object with the given cache, sattle_task, tles,"""
         mock_task = sattle_task or MagicMock()
         mock_task.run.return_value = [[], []]
+        default_tles = [TLE('1 25544U 98067A   24001.50000000',
+                            '2 25544  51.6432 297.8030')]
         return {
             'visit_satellite_cache': cache if cache is not None else defaultdict(dict),
             'sattleTask': mock_task,
-            'tles': tles or [],
-            'tles_age': tles_age or [],
+            'tles': tles if tles is not None else default_tles,
+            'tles_age': tles_age if tles_age is not None else [0.0],
             'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             'historical_catalog_lock': asyncio.Lock(),
         }
@@ -366,7 +368,14 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
         """Test that a visit already in the cache returns 200"""
         visit_id = 999
         cache = defaultdict(dict)
-        cache[visit_id] = {'matched_satellites': [[], []], 'compute_time': 0}
+        app = self._make_app(cache=cache)
+        # Give the cached entry the same catalog timestamp as the
+        # app so the newer-catalog check does not trigger a recompute.
+        cache[visit_id] = {
+            'matched_satellites': [[], []],
+            'compute_time': 0,
+            'tle_catalog_timestamp': app['tle_catalog_timestamp'],
+        }
         body = {
             'visit_id': visit_id,
             'exposure_start_mjd': 60641.0,
@@ -374,7 +383,7 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'boresight_ra': 38.0,
             'boresight_dec': 7.0,
         }
-        request = self._make_request(body, self._make_app(cache=cache))
+        request = self._make_request(body, app)
         response = await visit_handler(request)
         self.assertEqual(response.status, 200)
 
