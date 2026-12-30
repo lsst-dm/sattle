@@ -720,10 +720,18 @@ async def visit_handler(request):
                     f"cached catalog={cached_ts}, current catalog={current_ts}")
 
     try:
-        # Used if re-running a pipeline on previous visits
+        # Used if re-running a pipeline on previous visits.
+        # A global lock serializes all historical requests so that
+        # batch-mode visits arriving in parallel don't each fire
+        # their own catalog fetch to space-track.org.  The first
+        # request through fetches the catalog and writes to the
+        # cache; subsequent requests for the same visit find the
+        # cache populated and return immediately.
         if is_historical:
             date_key = str(data['exposure_start_mjd'])
             async with request.app['historical_catalog_lock']:
+                # Re-check the cache inside the lock: another request
+                # may have populated it while processing
                 if cache_key in cache:
                     msg = f"Visit {data['visit_id']} already loaded."
                     return web.Response(status=200, text=msg)
@@ -743,6 +751,8 @@ async def visit_handler(request):
                     tles=tles,
                     tles_age=tles_age)
 
+                # Write to cache inside the lock so it is visible to
+                # other requests as soon as they acquire it.
                 _evict_oldest_visits(cache, MAX_CACHE_VISITS)
                 cache[cache_key]['matched_satellites'] = matched_satellites
                 cache[cache_key]['compute_time'] = time()
