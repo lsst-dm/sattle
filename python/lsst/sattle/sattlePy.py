@@ -253,9 +253,12 @@ class SattleFilterTask:
             satellite_tracks = self.satellite_tracks(track_width, sat_coords, visit_id, detector_id)
 
             if len(satellite_tracks) == 0:
-                logger.warning(f"All satellite track polygons failed to construct "
-                               f"for visit {visit_id}, detector {detector_id}")
-                return source_ids
+                raise RuntimeError(
+                    f"All satellite track polygons failed to "
+                    f"construct for visit {visit_id}, detector "
+                    f"{detector_id}. Matched satellites exist but"
+                    f" no valid tracks could be built."
+                )
 
             # Check for intersections and get allowed IDs
             id_allow_list = self._check_tracks(bbox_sph_coords, satellite_tracks, source_ids)
