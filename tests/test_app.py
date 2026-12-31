@@ -37,7 +37,7 @@ from lsst.sattle.app.constants import (
 )
 from lsst.sattle.app.main import (
     _default_refresh_status, _catalog_age_hours,
-    MAX_CACHE_VISITS, MAX_HISTORICAL_CATALOGS, HISTORICAL_RETRY_DELAY,
+    MAX_CACHE_VISITS,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,

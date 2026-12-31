@@ -32,8 +32,6 @@ from astropy.time import Time, TimeDelta
 from lsst.sattle.app.main import (
     TLE,
     MAX_CACHE_VISITS,
-    MAX_HISTORICAL_CATALOGS,
-    HISTORICAL_RETRY_DELAY,
     _evict_oldest_visits,
     format_date_for_catalog,
     get_cache_handler,
