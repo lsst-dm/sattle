@@ -22,7 +22,7 @@
 from collections import defaultdict
 import asyncio
 from aiohttp import web
-from time import time
+from time import time, monotonic
 import logging
 import os
 import resource
@@ -45,7 +45,9 @@ CATALOG_REFRESH_INTERVAL = 3600   # 1 hour between refresh attempts
 CATALOG_REFRESH_TIMEOUT = 600     # 10 minutes max per refresh attempt
 CATALOG_AGE_WARNING_HOURS = 24
 CATALOG_AGE_ERROR_HOURS = 72      # 3 days
-MAX_CACHE_VISITS = 4000
+MAX_CACHE_VISITS = 1000
+MAX_HISTORICAL_CATALOGS = 10
+HISTORICAL_RETRY_DELAY = 60
 logger = logging.getLogger(__name__)
 
 
@@ -489,11 +491,11 @@ async def tle_update(app):
     while True:
         status = app['tle_refresh_status']
         try:
-            # Retry quickly when catalog is missing, otherwise hourly
+            # With no catalog, retry after 1, 2, 4, ... minutes, up to an hour.
+            delay = CATALOG_REFRESH_INTERVAL
             if app.get('tle_catalog_timestamp') is None:
-                await asyncio.sleep(60)
-            else:
-                await asyncio.sleep(CATALOG_REFRESH_INTERVAL)
+                delay = min(60 * 2**status['refresh_failure_count'], delay)
+            await asyncio.sleep(delay)
             if app['tle_refresh_lock'].locked():
                 logger.info("Skipping hourly TLE refresh, a refresh is already in progress")
                 continue
@@ -728,18 +730,34 @@ async def visit_handler(request):
         # cache; subsequent requests for the same visit find the
         # cache populated and return immediately.
         if is_historical:
-            date_key = str(data['exposure_start_mjd'])
+            date_key = str(round(data['exposure_start_mjd'], 1))
             async with request.app['historical_catalog_lock']:
                 # Re-check the cache inside the lock: another request
                 # may have populated it while processing
                 if cache_key in cache:
                     msg = f"Visit {data['visit_id']} already loaded."
                     return web.Response(status=200, text=msg)
-                tles, tles_age = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        read_tles, 'catalog', date=date_key, all_cats=ALL_CATS),
-                    timeout=CATALOG_REFRESH_TIMEOUT,
-                )
+                catalogs = request.app['historical_catalogs']
+                if date_key not in catalogs:
+                    backoff = request.app['historical_backoff']
+                    wait = backoff['retry_at'] - monotonic()
+                    if wait > 0:
+                        msg = f"Last historical catalog fetch failed, retry in {wait:.0f}s"
+                        return web.Response(status=503, text=msg,
+                                            headers={'Retry-After': str(int(wait) + 1)})
+                    try:
+                        catalog = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                read_tles, 'catalog', date=date_key, all_cats=ALL_CATS),
+                            timeout=CATALOG_REFRESH_TIMEOUT,
+                        )
+                    except Exception:
+                        backoff['retry_at'] = monotonic() + HISTORICAL_RETRY_DELAY
+                        raise
+                    if len(catalogs) >= MAX_HISTORICAL_CATALOGS:
+                        catalogs.pop(next(iter(catalogs)))
+                    catalogs[date_key] = catalog
+                tles, tles_age = catalogs[date_key]
                 logger.info(f"Using historical catalog: date={data['exposure_start_mjd']}")
 
                 matched_satellites = sattleTask.run(
@@ -905,6 +923,8 @@ def create_app(visit_satellite_cache, tles, tles_age,
     app['tle_refresh_status'] = _default_refresh_status()
     app['tle_refresh_lock'] = asyncio.Lock()
     app['historical_catalog_lock'] = asyncio.Lock()
+    app['historical_catalogs'] = {}
+    app['historical_backoff'] = {'retry_at': 0}
 
     app.on_startup.append(start_background_tasks)
     app.on_cleanup.append(cleanup_background_tasks)

@@ -37,7 +37,7 @@ from lsst.sattle.app.constants import (
 )
 from lsst.sattle.app.main import (
     _default_refresh_status, _catalog_age_hours,
-    MAX_CACHE_VISITS,
+    MAX_CACHE_VISITS, MAX_HISTORICAL_CATALOGS, HISTORICAL_RETRY_DELAY,
     tle_time_to_jd, format_date_for_catalog, get_current_tle_time,
     merge_and_deduplicate_catalogs, TLE, read_tles,
     visit_handler, diasource_handler, get_cache_handler, health_handler,
@@ -419,6 +419,8 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.app['tle_refresh_status'] = _default_refresh_status()
         self.app['tle_refresh_lock'] = asyncio.Lock()
         self.app['historical_catalog_lock'] = asyncio.Lock()
+        self.app['historical_catalogs'] = {}
+        self.app['historical_backoff'] = {'retry_at': 0}
 
         self.server = TestServer(self.app)
         self.client = TestClient(self.server)
@@ -935,8 +937,8 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
             }
             data2 = {
                 'visit_id': 'hist_b',
-                'exposure_start_mjd': 60641.0,
-                'exposure_end_mjd': 60641.001,
+                'exposure_start_mjd': 60642.0,
+                'exposure_end_mjd': 60642.001,
                 'boresight_ra': 38.0,
                 'boresight_dec': 7.0,
                 'historical': True,

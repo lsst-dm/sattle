@@ -32,6 +32,8 @@ from astropy.time import Time, TimeDelta
 from lsst.sattle.app.main import (
     TLE,
     MAX_CACHE_VISITS,
+    MAX_HISTORICAL_CATALOGS,
+    HISTORICAL_RETRY_DELAY,
     _evict_oldest_visits,
     format_date_for_catalog,
     get_cache_handler,
@@ -347,6 +349,8 @@ class TestVisitHandler(unittest.IsolatedAsyncioTestCase):
             'tles_age': tles_age if tles_age is not None else [0.0],
             'tle_catalog_timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             'historical_catalog_lock': asyncio.Lock(),
+            'historical_catalogs': {},
+            'historical_backoff': {'retry_at': 0},
         }
 
     def _make_request(self, body, app_data):
